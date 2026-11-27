@@ -10,30 +10,43 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 FB_COOKIES_JSON = os.environ.get("FB_COOKIES_JSON", "").strip()
+SCAN_MODE = os.environ.get("SCAN_MODE", "all").strip().lower()
+CUSTOM_QUERY = os.environ.get("CUSTOM_QUERY", "").strip()
 SEEN_FILE = "seen_ids.json"
 
-# Tune queries, min_price, and max_price anytime
-SEARCHES = [
-    {"query": "manual car", "city": "denver", "min_price": 800, "max_price": 15000},
-    {"query": "pickup truck", "city": "denver", "min_price": 1500, "max_price": 25000},
-    {"query": "project car", "city": "denver", "min_price": 500, "max_price": 10000},
-    {"query": "audi bmw mercedes", "city": "denver", "min_price": 1000, "max_price": 15000},
-]
+PROFILES = {
+    "restoration": [
+        {"query": "1966 mercedes", "city": "denver", "min_price": 500, "max_price": 10000, "lane": "Restoration / Classic"},
+        {"query": "classic mercedes", "city": "denver", "min_price": 500, "max_price": 10000, "lane": "Restoration / Classic"},
+        {"query": "vintage sedan wagon", "city": "denver", "min_price": 500, "max_price": 9000, "lane": "Restoration / Classic"},
+    ],
+    "swap_build": [
+        {"query": "vr6", "city": "denver", "min_price": 500, "max_price": 4500, "lane": "DIY Swap / Build"},
+        {"query": "07k vw audi", "city": "denver", "min_price": 500, "max_price": 4500, "lane": "DIY Swap / Build"},
+        {"query": "manual rwd coupe sedan", "city": "denver", "min_price": 800, "max_price": 4000, "lane": "DIY Swap / Build"},
+        {"query": "v8 project car", "city": "denver", "min_price": 800, "max_price": 4500, "lane": "DIY Swap / Build"},
+    ],
+    "flip_lemon": [
+        {"query": "mechanic special", "city": "denver", "min_price": 200, "max_price": 2000, "lane": "Cheap Flip / Lemon"},
+        {"query": "needs work runs", "city": "denver", "min_price": 300, "max_price": 2000, "lane": "Cheap Flip / Lemon"},
+        {"query": "bad title or misfire car", "city": "denver", "min_price": 250, "max_price": 2000, "lane": "Cheap Flip / Lemon"},
+    ],
+}
 
 JUNK_WORDS = {
     "lego", "hot wheels", "matchbox", "diecast", "toy", "toys", "rc car",
     "pajamas", "sleepies", "onesie", "shirt", "hoodie", "shoes", "key fob",
-    "keychain", "keyring", "locksmith", "sticker", "decal", "poster", "frame",
-    "floor mat", "seat cover", "hubcap", "wheel only", "tire only",
+    "keychain", "keyring", "locksmith", "sticker", "decal", "poster",
+    "floor mat", "seat cover", "hubcap", "part out", "parts only", "shell only",
+    "engine only", "transmission only", "title only", "financing", "down payment",
 }
 
 VEHICLE_WORDS = {
     "truck", "pickup", "suv", "sedan", "coupe", "wagon", "hatchback", "van",
     "awd", "4wd", "4x4", "rwd", "fwd", "manual", "automatic", "miles", "mi",
-    "title", "runs", "drives", "v6", "v8", "turbo", "diesel", "ford", "chevy",
-    "chevrolet", "toyota", "honda", "nissan", "audi", "bmw", "mercedes",
-    "volkswagen", "vw", "subaru", "jeep", "dodge", "ram", "gmc", "lexus",
-    "acura", "mazda", "hyundai", "kia", "porsche", "volvo",
+    "title", "runs", "drives", "vr6", "r32", "r36", "07k", "v6", "v8", "i6",
+    "turbo", "diesel", "ford", "chevy", "chevrolet", "toyota", "honda",
+    "audi", "bmw", "mercedes", "volkswagen", "vw", "subaru", "jeep", "porsche",
 }
 
 
@@ -49,19 +62,16 @@ def save_seen(seen_set):
         json.dump(sorted(list(seen_set))[-2000:], f, indent=2)
 
 
-def http_post_json(url, payload):
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+def http_post_json(url, payload, headers=None):
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST")
+    with urllib.request.urlopen(req, timeout=25) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def send_telegram_message(text):
+def send_telegram(text):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     http_post_json(
         url,
@@ -107,16 +117,16 @@ def looks_like_real_vehicle(title_text, full_text):
     return any(w in re.findall(r"[a-z0-9]+", blob) for w in VEHICLE_WORDS)
 
 
-def build_car_note(title, price, location, search_query, min_price, max_price):
+def evaluate_find(title, price, numeric_price, location, lane, min_p, max_p):
     if GEMINI_API_KEY:
         prompt = (
-            "Quick car/truck deal check for a builder/driver in Northglenn/Denver, CO.\n"
-            f"Query: {search_query} | Target range: ${min_price}-${max_price}\n"
+            "You are evaluating a Facebook Marketplace vehicle for a hands-on mechanic, builder, and flipper in Northglenn/Denver, CO.\n"
+            f"Lane: {lane} | Target buy range: ${min_p:,}-${max_p:,} (keep total build/mods/reliability realistic, ~$500-$5,000 extra depending on lane).\n"
             f"Listing: {title} | Price: {price} | Location: {location}\n"
-            "Write 3 short bullet lines in Telegram HTML (<b> and <i> only, no asterisks):\n"
-            "• <b>Why Get It:</b> ...\n"
-            "• <b>Project / Use Angle:</b> ...\n"
-            "• <b>Price Check:</b> ..."
+            "Return ONLY these 3 short bullet lines in Telegram HTML (<b> and <i> only, no asterisks):\n"
+            "• <b>Why It's Smart / Cheap:</b> ...\n"
+            "• <b>What It Could Turn Into:</b> ...\n"
+            "• <b>What to Verify First:</b> ..."
         )
         for model in ("gemini-3.8-flash", "gemini-3.5-flash-lite"):
             try:
@@ -130,17 +140,29 @@ def build_car_note(title, price, location, search_query, min_price, max_price):
                     if parts and parts[0].get("text"):
                         return parts[0]["text"].strip()
             except Exception as e:
-                print(f"Gemini note fallback ({model}): {e}")
+                print(f"Gemini eval error ({model}): {e}")
 
     return (
-        f"• <b>Why Get It:</b> Local {search_query} listing in {location} at {price}.\n"
-        f"• <b>Project / Use Angle:</b> Daily driver, project build, or flip candidate.\n"
-        f"• <b>Price Check:</b> Inside your ${min_price:,}–${max_price:,} range."
+        f"• <b>Why It's Smart / Cheap:</b> Listed at {price} inside your ${min_p:,}–${max_p:,} {lane} window.\n"
+        f"• <b>What It Could Turn Into:</b> {lane} build, DIY swap candidate, or quick fix-and-flip.\n"
+        f"• <b>What to Verify First:</b> Rust/frame, compression/timing/leaks, title status, and actual local pickup."
     )
+
+
+def get_searches():
+    if CUSTOM_QUERY:
+        return [{"query": CUSTOM_QUERY, "city": "denver", "min_price": 200, "max_price": 10000, "lane": "Custom Scan"}]
+    if SCAN_MODE in PROFILES:
+        return PROFILES[SCAN_MODE]
+    combined = []
+    for k in ("restoration", "swap_build", "flip_lemon"):
+        combined.extend(PROFILES[k][:2])
+    return combined
 
 
 def main():
     seen = load_seen()
+    searches = get_searches()
     new_hits = 0
 
     with sync_playwright() as p:
@@ -160,34 +182,35 @@ def main():
                 print("Loaded FB_COOKIES_JSON.")
             except Exception as e:
                 print("Cookie load warning:", e)
-        else:
-            print("No FB_COOKIES_JSON set — running without login cookies.")
 
         page = context.new_page()
 
-        for item in SEARCHES:
+        for item in searches:
             q_encoded = urllib.parse.quote(item["query"])
             url = (
                 f"https://www.facebook.com/marketplace/{item['city']}/search/"
                 f"?query={q_encoded}&sortBy=creation_time_descend"
             )
-            print(f"--- Search: {item['query']} (${item['min_price']}-${item['max_price']}) ---")
+            print(f"--- [{item['lane']}] {item['query']} (${item['min_price']}-${item['max_price']}) ---")
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(4000)
 
             current_url = page.url.lower()
             if "login" in current_url or "checkpoint" in current_url:
-                print(f"BLOCKED: Facebook redirected to {page.url}")
+                print(f"BLOCKED: Redirected to {page.url}")
+                send_telegram(
+                    "<b>⚠️ Marketplace Scan Blocked</b>\n━━━━━━━━━━━━━━\n"
+                    "Facebook asked for login/checkpoint on this run. Refresh <code>FB_COOKIES_JSON</code> when needed."
+                )
                 break
 
             page.mouse.wheel(0, 1800)
             page.wait_for_timeout(2500)
 
             links = page.locator("a[href*='/marketplace/item/']").all()
-            print(f"Found {len(links)} raw listing links.")
+            print(f"Found {len(links)} raw links.")
 
-            kept = 0
-            for link in links[:20]:
+            for link in links[:15]:
                 href = link.get_attribute("href") or ""
                 if "/marketplace/item/" not in href:
                     continue
@@ -211,31 +234,32 @@ def main():
                     continue
 
                 clean_url = f"https://www.facebook.com/marketplace/item/{item_id}/"
-                note = build_car_note(
-                    title_text, price_text, loc_text, item["query"], min_p, max_p
+                analysis = evaluate_find(
+                    title_text, price_text, numeric_price, loc_text, item["lane"], min_p, max_p
                 )
 
                 msg = (
-                    f"<b>🚗 Car / Truck Find</b>\n"
+                    f"<b>🚗 {item['lane']}</b>\n"
                     f"━━━━━━━━━━━━━━\n"
                     f"• <b>Vehicle:</b> {title_text}\n"
                     f"• <b>Price:</b> <b>{price_text}</b>\n"
                     f"• <b>Location:</b> {loc_text}\n"
-                    f"{note}\n"
+                    f"{analysis}\n"
                     f"• <a href=\"{clean_url}\">Open Listing</a>"
                 )
-                send_telegram_message(msg)
+                send_telegram(msg)
                 seen.add(item_id)
                 new_hits += 1
-                kept += 1
                 time.sleep(1)
-
-            print(f"Sent {kept} filtered vehicle alerts for '{item['query']}'.")
 
         browser.close()
 
     save_seen(seen)
-    print(f"Finished. Total new vehicle alerts sent: {new_hits}.")
+    send_telegram(
+        f"<b>✅ Scan Complete ({SCAN_MODE})</b>\n━━━━━━━━━━━━━━\n"
+        f"• <b>New Qualifying Finds Sent:</b> <b>{new_hits}</b>"
+    )
+    print(f"Finished. Sent {new_hits} alerts.")
 
 
 if __name__ == "__main__":
