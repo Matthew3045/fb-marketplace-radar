@@ -11,11 +11,12 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 FB_COOKIES_JSON = os.environ.get("FB_COOKIES_JSON", "").strip()
 SEEN_FILE = "seen_ids.json"
 
+# Cars & trucks only — edit or expand this list anytime when you pick specific models
 SEARCHES = [
-    {"query": "Audi A4 1.8T manual", "city": "denver", "max_price": 4500},
-    {"query": "Mercedes W110", "city": "denver", "max_price": 8000},
-    {"query": "LS engine swap", "city": "denver", "max_price": 3500},
-    {"query": "Sony FE lens", "city": "denver", "max_price": 900},
+    {"query": "cars", "city": "denver", "max_price": 15000},
+    {"query": "trucks", "city": "denver", "max_price": 25000},
+    {"query": "pickup truck", "city": "denver", "max_price": 25000},
+    {"query": "sedan coupe wagon", "city": "denver", "max_price": 15000},
 ]
 
 
@@ -56,39 +57,16 @@ def send_telegram_message(text):
     )
 
 
-def send_telegram_photo(photo_url, caption):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
-    try:
-        http_post_json(
-            url,
-            {
-                "chat_id": CHAT_ID,
-                "photo": photo_url,
-                "caption": caption[:1024],
-                "parse_mode": "HTML",
-            },
-        )
-        return True
-    except Exception as e:
-        print("Photo send fallback to text:", e)
-        send_telegram_message(caption)
-        return False
-
-
-def build_deal_pitch(title, price, location, search_query, max_price, url):
+def build_car_note(title, price, location, search_query, max_price):
     if GEMINI_API_KEY:
         prompt = (
-            "Evaluate this Facebook Marketplace listing for a hands-on builder, mechanic, "
-            "and media creator in Northglenn/Denver, CO.\n"
-            f"Search: {search_query} (Max target price: ${max_price})\n"
-            f"Title: {title}\n"
-            f"Price: {price}\n"
-            f"Location: {location}\n\n"
-            "Write a punchy Telegram HTML response with:\n"
-            "• <b>Why Get It:</b> (1-2 sentences)\n"
-            "• <b>Project Ideas:</b> (1-2 concrete builds, swaps, restorations, or content/flip angles)\n"
-            "• <b>Why Smart / Cheap:</b> (1-2 sentences on price vs. market/parts/resale value)\n"
-            "Use ONLY <b> and <i> tags. No markdown asterisks."
+            "Quick car/truck buy check for someone in Northglenn/Denver, CO.\n"
+            f"Search category: {search_query} (Max price: ${max_price})\n"
+            f"Listing: {title} | Price: {price} | Location: {location}\n"
+            "Write 3 short lines in Telegram HTML (<b> and <i> only, no asterisks):\n"
+            "• <b>Why Get It:</b> ...\n"
+            "• <b>Project / Use Angle:</b> ...\n"
+            "• <b>Price Check:</b> ..."
         )
         for model in ("gemini-3.8-flash", "gemini-3.5-flash-lite"):
             try:
@@ -102,30 +80,18 @@ def build_deal_pitch(title, price, location, search_query, max_price, url):
                     if parts and parts[0].get("text"):
                         return parts[0]["text"].strip()
             except Exception as e:
-                print(f"Gemini {model} error:", e)
+                print(f"Gemini note fallback ({model}): {e}")
 
     return (
-        f"• <b>Why Get It:</b> Matches your <i>{search_query}</i> radar near {location} at {price}.\n"
-        f"• <b>Project Ideas:</b> Parts donor, daily/project build, or clean-up &amp; flip.\n"
-        f"• <b>Why Smart / Cheap:</b> Listed at or under your ${max_price} cap—worth checking fast before good local listings disappear."
+        f"• <b>Why Get It:</b> Local {search_query} listing near {location} at {price}.\n"
+        f"• <b>Project / Use Angle:</b> Daily driver, project build, or flip candidate.\n"
+        f"• <b>Price Check:</b> Within your ${max_price} cap."
     )
 
 
 def parse_price(price_str):
     digits = "".join(c for c in price_str if c.isdigit())
     return int(digits) if digits else None
-
-
-def extract_photo_url(link_locator):
-    try:
-        imgs = link_locator.locator("img").all()
-        for img in imgs:
-            src = img.get_attribute("src") or ""
-            if src.startswith("http"):
-                return src
-    except Exception:
-        pass
-    return ""
 
 
 def main():
@@ -146,26 +112,35 @@ def main():
                     if c.get("sameSite") not in ("Strict", "Lax", "None"):
                         c["sameSite"] = "Lax"
                 context.add_cookies(cookies)
+                print("Loaded FB_COOKIES_JSON.")
             except Exception as e:
                 print("Cookie load warning:", e)
+        else:
+            print("No FB_COOKIES_JSON set — running without login cookies.")
 
         page = context.new_page()
 
         for item in SEARCHES:
             q_encoded = urllib.parse.quote(item["query"])
-            url = f"https://www.facebook.com/marketplace/{item['city']}/search/?query={q_encoded}&sortBy=creation_time_descend"
-            print(f"Checking: {url}")
+            url = (
+                f"https://www.facebook.com/marketplace/{item['city']}/search/"
+                f"?query={q_encoded}&sortBy=creation_time_descend"
+            )
+            print(f"--- Search: {item['query']} (max ${item['max_price']}) ---")
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(4000)
 
-            if "login" in page.url.lower():
-                print("Facebook redirected to login wall. Add FB_COOKIES_JSON from a burner FB account.")
+            current_url = page.url.lower()
+            if "login" in current_url or "checkpoint" in current_url:
+                print(f"BLOCKED: Facebook redirected to {page.url}")
                 break
 
             page.mouse.wheel(0, 1800)
             page.wait_for_timeout(2500)
 
             links = page.locator("a[href*='/marketplace/item/']").all()
+            print(f"Found {len(links)} raw listing links on page.")
+
             for link in links[:20]:
                 href = link.get_attribute("href") or ""
                 if "/marketplace/item/" not in href:
@@ -185,27 +160,19 @@ def main():
                     seen.add(item_id)
                     continue
 
-                photo_url = extract_photo_url(link)
                 clean_url = f"https://www.facebook.com/marketplace/item/{item_id}/"
-                pitch = build_deal_pitch(
-                    title_text, price_text, loc_text, item["query"], max_p or 0, clean_url
-                )
+                note = build_car_note(title_text, price_text, loc_text, item["query"], max_p or 0)
 
                 msg = (
-                    f"<b>🔥 FB Marketplace Find</b>\n"
+                    f"<b>🚗 Car / Truck Find</b>\n"
                     f"━━━━━━━━━━━━━━\n"
-                    f"• <b>Item:</b> {title_text}\n"
+                    f"• <b>Vehicle:</b> {title_text}\n"
                     f"• <b>Price:</b> <b>{price_text}</b>\n"
                     f"• <b>Location:</b> {loc_text}\n"
-                    f"{pitch}\n"
+                    f"{note}\n"
                     f"• <a href=\"{clean_url}\">Open Listing</a>"
                 )
-
-                if photo_url:
-                    send_telegram_photo(photo_url, msg)
-                else:
-                    send_telegram_message(msg)
-
+                send_telegram_message(msg)
                 seen.add(item_id)
                 new_hits += 1
                 time.sleep(1)
@@ -213,7 +180,7 @@ def main():
         browser.close()
 
     save_seen(seen)
-    print(f"Done. Sent {new_hits} new alerts.")
+    print(f"Finished. Sent {new_hits} new Telegram alerts.")
 
 
 if __name__ == "__main__":
