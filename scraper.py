@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import urllib.parse
@@ -11,13 +12,29 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 FB_COOKIES_JSON = os.environ.get("FB_COOKIES_JSON", "").strip()
 SEEN_FILE = "seen_ids.json"
 
-# Cars & trucks only — edit or expand this list anytime when you pick specific models
+# Tune queries, min_price, and max_price anytime
 SEARCHES = [
-    {"query": "cars", "city": "denver", "max_price": 15000},
-    {"query": "trucks", "city": "denver", "max_price": 25000},
-    {"query": "pickup truck", "city": "denver", "max_price": 25000},
-    {"query": "sedan coupe wagon", "city": "denver", "max_price": 15000},
+    {"query": "manual car", "city": "denver", "min_price": 800, "max_price": 15000},
+    {"query": "pickup truck", "city": "denver", "min_price": 1500, "max_price": 25000},
+    {"query": "project car", "city": "denver", "min_price": 500, "max_price": 10000},
+    {"query": "audi bmw mercedes", "city": "denver", "min_price": 1000, "max_price": 15000},
 ]
+
+JUNK_WORDS = {
+    "lego", "hot wheels", "matchbox", "diecast", "toy", "toys", "rc car",
+    "pajamas", "sleepies", "onesie", "shirt", "hoodie", "shoes", "key fob",
+    "keychain", "keyring", "locksmith", "sticker", "decal", "poster", "frame",
+    "floor mat", "seat cover", "hubcap", "wheel only", "tire only",
+}
+
+VEHICLE_WORDS = {
+    "truck", "pickup", "suv", "sedan", "coupe", "wagon", "hatchback", "van",
+    "awd", "4wd", "4x4", "rwd", "fwd", "manual", "automatic", "miles", "mi",
+    "title", "runs", "drives", "v6", "v8", "turbo", "diesel", "ford", "chevy",
+    "chevrolet", "toyota", "honda", "nissan", "audi", "bmw", "mercedes",
+    "volkswagen", "vw", "subaru", "jeep", "dodge", "ram", "gmc", "lexus",
+    "acura", "mazda", "hyundai", "kia", "porsche", "volvo",
+}
 
 
 def load_seen():
@@ -57,13 +74,46 @@ def send_telegram_message(text):
     )
 
 
-def build_car_note(title, price, location, search_query, max_price):
+def extract_card_fields(raw_text, fallback_title, fallback_city):
+    lines = [l.strip() for l in (raw_text or "").split("\n") if l.strip()]
+    price_text = "Price N/A"
+    numeric_price = None
+    non_price_lines = []
+
+    for line in lines:
+        if numeric_price is None and "$" in line:
+            m = re.search(r"\$\s*([0-9,]+)", line)
+            if m:
+                val = int(m.group(1).replace(",", ""))
+                if val > 0:
+                    numeric_price = val
+                    price_text = f"${val:,}"
+                    continue
+        if line.lower() in ("just listed", "price reduced", "pending"):
+            continue
+        non_price_lines.append(line)
+
+    title_text = non_price_lines[0] if non_price_lines else fallback_title
+    loc_text = non_price_lines[1] if len(non_price_lines) > 1 else fallback_city.title()
+    return price_text, numeric_price, title_text, loc_text
+
+
+def looks_like_real_vehicle(title_text, full_text):
+    blob = f"{title_text} {full_text}".lower()
+    if any(bad in blob for bad in JUNK_WORDS):
+        return False
+    if re.search(r"\b(19[5-9]\d|20[0-2]\d)\b", blob):
+        return True
+    return any(w in re.findall(r"[a-z0-9]+", blob) for w in VEHICLE_WORDS)
+
+
+def build_car_note(title, price, location, search_query, min_price, max_price):
     if GEMINI_API_KEY:
         prompt = (
-            "Quick car/truck buy check for someone in Northglenn/Denver, CO.\n"
-            f"Search category: {search_query} (Max price: ${max_price})\n"
+            "Quick car/truck deal check for a builder/driver in Northglenn/Denver, CO.\n"
+            f"Query: {search_query} | Target range: ${min_price}-${max_price}\n"
             f"Listing: {title} | Price: {price} | Location: {location}\n"
-            "Write 3 short lines in Telegram HTML (<b> and <i> only, no asterisks):\n"
+            "Write 3 short bullet lines in Telegram HTML (<b> and <i> only, no asterisks):\n"
             "• <b>Why Get It:</b> ...\n"
             "• <b>Project / Use Angle:</b> ...\n"
             "• <b>Price Check:</b> ..."
@@ -83,15 +133,10 @@ def build_car_note(title, price, location, search_query, max_price):
                 print(f"Gemini note fallback ({model}): {e}")
 
     return (
-        f"• <b>Why Get It:</b> Local {search_query} listing near {location} at {price}.\n"
+        f"• <b>Why Get It:</b> Local {search_query} listing in {location} at {price}.\n"
         f"• <b>Project / Use Angle:</b> Daily driver, project build, or flip candidate.\n"
-        f"• <b>Price Check:</b> Within your ${max_price} cap."
+        f"• <b>Price Check:</b> Inside your ${min_price:,}–${max_price:,} range."
     )
-
-
-def parse_price(price_str):
-    digits = "".join(c for c in price_str if c.isdigit())
-    return int(digits) if digits else None
 
 
 def main():
@@ -126,7 +171,7 @@ def main():
                 f"https://www.facebook.com/marketplace/{item['city']}/search/"
                 f"?query={q_encoded}&sortBy=creation_time_descend"
             )
-            print(f"--- Search: {item['query']} (max ${item['max_price']}) ---")
+            print(f"--- Search: {item['query']} (${item['min_price']}-${item['max_price']}) ---")
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(4000)
 
@@ -139,8 +184,9 @@ def main():
             page.wait_for_timeout(2500)
 
             links = page.locator("a[href*='/marketplace/item/']").all()
-            print(f"Found {len(links)} raw listing links on page.")
+            print(f"Found {len(links)} raw listing links.")
 
+            kept = 0
             for link in links[:20]:
                 href = link.get_attribute("href") or ""
                 if "/marketplace/item/" not in href:
@@ -149,19 +195,25 @@ def main():
                 if not item_id or item_id in seen:
                     continue
 
-                lines = [l.strip() for l in (link.inner_text() or "").split("\n") if l.strip()]
-                price_text = lines[0] if lines else "Price N/A"
-                title_text = lines[1] if len(lines) > 1 else item["query"]
-                loc_text = lines[2] if len(lines) > 2 else item["city"].title()
+                raw_text = link.inner_text() or ""
+                price_text, numeric_price, title_text, loc_text = extract_card_fields(
+                    raw_text, item["query"], item["city"]
+                )
 
-                numeric_price = parse_price(price_text)
-                max_p = item.get("max_price")
-                if max_p and numeric_price and numeric_price > max_p:
+                min_p = item.get("min_price", 0)
+                max_p = item.get("max_price", 9999999)
+                if numeric_price is None or numeric_price < min_p or numeric_price > max_p:
+                    seen.add(item_id)
+                    continue
+
+                if not looks_like_real_vehicle(title_text, raw_text):
                     seen.add(item_id)
                     continue
 
                 clean_url = f"https://www.facebook.com/marketplace/item/{item_id}/"
-                note = build_car_note(title_text, price_text, loc_text, item["query"], max_p or 0)
+                note = build_car_note(
+                    title_text, price_text, loc_text, item["query"], min_p, max_p
+                )
 
                 msg = (
                     f"<b>🚗 Car / Truck Find</b>\n"
@@ -175,12 +227,15 @@ def main():
                 send_telegram_message(msg)
                 seen.add(item_id)
                 new_hits += 1
+                kept += 1
                 time.sleep(1)
+
+            print(f"Sent {kept} filtered vehicle alerts for '{item['query']}'.")
 
         browser.close()
 
     save_seen(seen)
-    print(f"Finished. Sent {new_hits} new Telegram alerts.")
+    print(f"Finished. Total new vehicle alerts sent: {new_hits}.")
 
 
 if __name__ == "__main__":
